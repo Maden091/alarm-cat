@@ -1,93 +1,111 @@
-"""Entry point for 'World's Worst Alarm Clock: Wake the Cat' visual bounty."""
+"""Entrypoint for the 'World's Worst Alarm Clock: Wake the Cat' visual bounty."""
 
 from __future__ import annotations
 
+import hashlib
 import os
 from pathlib import Path
 import struct
 import sys
+import zlib
 
-ASSET_NAME = "alarm-cat.png"
-OUTPUT_NAME = "entry.png"
-MAX_BYTES = 1024 * 1024
+ASSET_FILENAME = "alarm-cat.png"
+OUTPUT_FILENAME = "entry.png"
+MAX_FILE_BYTES = 1024 * 1024
 MAX_DIMENSION = 1024
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 PNG_IEND_CHUNK = b"\x00\x00\x00\x00IEND\xaeB`\x82"
+VALID_BIT_DEPTHS = {1, 2, 4, 8, 16}
+VALID_COLOR_TYPES = {0, 2, 3, 4, 6}
 
 
-def resolve_asset_path() -> Path:
-    """Locate the bundled artwork relative to this script, never cwd."""
-    return Path(__file__).resolve().parent / ASSET_NAME
+def get_asset_path() -> Path:
+    """Resolve the bundled artwork relative to this script rather than cwd."""
+    return Path(__file__).resolve().parent / ASSET_FILENAME
 
 
-def resolve_output_dir() -> Path:
-    """Respect MAKEFUN_OUTPUT_DIR, else /output when present, else ./output."""
-    env_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "").strip()
-    if env_dir:
-        return Path(env_dir)
-    default_grader_dir = Path("/output")
-    if default_grader_dir.is_dir():
-        return default_grader_dir
+def get_output_dir() -> Path:
+    """Choose MAKEFUN_OUTPUT_DIR, else /output if present, else ./output."""
+    env_output = os.environ.get("MAKEFUN_OUTPUT_DIR", "").strip()
+    if env_output:
+        return Path(env_output)
+    grader_dir = Path("/output")
+    if grader_dir.is_dir():
+        return grader_dir
     return Path.cwd() / "output"
 
 
-def validate_png(payload: bytes) -> tuple[int, int]:
-    """Verify intact PNG header, dimensions <= 1024, trailer, and size <= 1 MiB."""
-    if not payload:
-        raise ValueError("asset payload is empty")
-    if len(payload) > MAX_BYTES:
-        raise ValueError(f"asset exceeds {MAX_BYTES} bytes ({len(payload)} bytes)")
-    if len(payload) < 33 or not payload.startswith(PNG_SIGNATURE):
-        raise ValueError("asset does not start with a valid PNG signature")
-    if payload[12:16] != b"IHDR":
-        raise ValueError("missing PNG IHDR chunk")
-    width, height = struct.unpack(">II", payload[16:24])
-    if width < 1 or height < 1 or width > MAX_DIMENSION or height > MAX_DIMENSION:
-        raise ValueError(f"invalid PNG dimensions {width}x{height} (max {MAX_DIMENSION})")
-    if not payload.endswith(PNG_IEND_CHUNK):
-        raise ValueError("missing PNG IEND trailer")
+def inspect_png(data: bytes) -> tuple[int, int]:
+    """Validate PNG header, IHDR integrity/CRC, size ceiling, and IEND trailer."""
+    size = len(data)
+    if size == 0:
+        raise ValueError("artwork file is empty")
+    if size > MAX_FILE_BYTES:
+        raise ValueError(f"artwork exceeds {MAX_FILE_BYTES} bytes ({size} bytes)")
+    if size < 33 or not data.startswith(PNG_SIGNATURE):
+        raise ValueError("artwork does not have a valid PNG signature")
+    ihdr_len = struct.unpack(">I", data[8:12])[0]
+    if ihdr_len != 13 or data[12:16] != b"IHDR":
+        raise ValueError("artwork has an invalid or missing IHDR chunk")
+    expected_crc = struct.unpack(">I", data[29:33])[0]
+    actual_crc = zlib.crc32(data[12:29]) & 0xFFFFFFFF
+    if actual_crc != expected_crc:
+        raise ValueError("artwork failed IHDR CRC-32 verification")
+    width, height, bit_depth, color_type = struct.unpack(">IIBB", data[16:26])
+    if not (1 <= width <= MAX_DIMENSION and 1 <= height <= MAX_DIMENSION):
+        raise ValueError(
+            f"artwork dimensions {width}x{height} exceed {MAX_DIMENSION}x{MAX_DIMENSION}"
+        )
+    if bit_depth not in VALID_BIT_DEPTHS or color_type not in VALID_COLOR_TYPES:
+        raise ValueError(
+            f"unsupported PNG format (bit_depth={bit_depth}, color_type={color_type})"
+        )
+    if not data.endswith(PNG_IEND_CHUNK):
+        raise ValueError("artwork is missing a valid PNG IEND trailer")
     return width, height
 
 
-def write_atomic(output_path: Path, payload: bytes) -> None:
-    """Write payload atomically inside the output directory."""
-    tmp_path = output_path.with_name(f".{output_path.name}.tmp.{os.getpid()}")
+def atomic_write(target: Path, data: bytes) -> None:
+    """Atomically write bytes into the destination directory."""
+    staging = target.with_name(f".{target.name}.{os.getpid()}.tmp")
     try:
-        tmp_path.write_bytes(payload)
-        os.replace(tmp_path, output_path)
+        staging.write_bytes(data)
+        os.replace(staging, target)
     finally:
-        if tmp_path.exists():
-            tmp_path.unlink()
+        if staging.exists():
+            staging.unlink()
 
 
 def main() -> int:
-    asset_path = resolve_asset_path()
+    asset_path = get_asset_path()
     if not asset_path.is_file():
-        print(f"error: asset not found at {asset_path}", file=sys.stderr)
+        print(f"error: bundled artwork not found at {asset_path}", file=sys.stderr)
         return 1
 
-    payload = asset_path.read_bytes()
     try:
-        width, height = validate_png(payload)
-    except ValueError as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        payload = asset_path.read_bytes()
+        width, height = inspect_png(payload)
+    except (OSError, ValueError) as err:
+        print(f"error: {err}", file=sys.stderr)
         return 1
 
-    output_dir = resolve_output_dir()
-    if not output_dir.exists():
-        output_dir.mkdir(parents=True, exist_ok=True)
-    output_path = output_dir / OUTPUT_NAME
+    output_dir = get_output_dir()
+    output_path = output_dir / OUTPUT_FILENAME
 
-    write_atomic(output_path, payload)
-    written_size = output_path.stat().st_size
-    if written_size != len(payload):
-        print(
-            f"error: size mismatch after write ({written_size} != {len(payload)})",
-            file=sys.stderr,
-        )
+    try:
+        if not output_dir.exists():
+            output_dir.mkdir(parents=True, exist_ok=True)
+        atomic_write(output_path, payload)
+        written_bytes = output_path.read_bytes()
+    except OSError as err:
+        print(f"error: failed writing {output_path}: {err}", file=sys.stderr)
         return 1
 
-    print(f"wrote {output_path} ({width}x{height} PNG, {written_size} bytes)")
+    if hashlib.sha256(written_bytes).digest() != hashlib.sha256(payload).digest():
+        print(f"error: post-write SHA-256 mismatch on {output_path}", file=sys.stderr)
+        return 1
+
+    print(f"wrote {output_path} ({width}x{height} PNG, {len(written_bytes)} bytes)")
     return 0
 
 
